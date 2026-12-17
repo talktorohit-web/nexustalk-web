@@ -1669,7 +1669,7 @@ video.media-real { max-height: 300px; }
     if (!rows.length) { list.innerHTML = `<div class="empty-state"><div class="big">🔍</div><div>No chats found</div></div>`; return; }
     list.innerHTML = rows.map(it => {
       const c = it.contact, outgoing = it.sender_id === session.uid;
-      return `<div class="chat-row ${it.unread ? "unread" : ""}" data-chat="${c.id}">
+      return `<div class="chat-row ${it.unread ? "unread" : ""}" data-chat="${escapeHtml(c.id)}">
         <div class="avatar" style="${avatarStyle(c)}">${escapeHtml(c.avatar)}</div>
         <div class="meta">
           <div class="line1"><span class="name">${escapeHtml(c.name)}</span><span class="time">${fmtListTime(it.last_at)}</span></div>
@@ -1855,7 +1855,7 @@ video.media-real { max-height: 300px; }
       return `<div class="bubble ${out ? "out" : "in"} is-deleted" data-id="${m.id}"><div class="txt deleted">🚫 ${out ? "You deleted this message" : "This message was deleted"}</div><span class="foot">${fmtTime(m.created_at)}</span></div>`;
     }
     const foot = `<span class="foot">${m.edited ? '<span class="edited">edited</span> ' : ""}${fmtTime(m.created_at)}${out ? tickSVG(m.status) : ""}</span>`;
-    const reply = m.replyTo ? `<div class="reply-quote${m.replyTo.id ? " tappable" : ""}"${m.replyTo.id ? ` data-reply-to="${m.replyTo.id}"` : ""}><div class="rq-name">${escapeHtml(m.replyTo.name || "")}</div><div class="rq-text">${escapeHtml(m.replyTo.snippet || "")}</div></div>` : "";
+    const reply = m.replyTo ? `<div class="reply-quote${m.replyTo.id ? " tappable" : ""}"${m.replyTo.id ? ` data-reply-to="${escapeHtml(m.replyTo.id)}"` : ""}><div class="rq-name">${escapeHtml(m.replyTo.name || "")}</div><div class="rq-text">${escapeHtml(m.replyTo.snippet || "")}</div></div>` : "";
     let inner = "";
     if (m.kind === "voice") {
       inner = `<div class="voice">${meta.data ? `<audio src="${escapeHtml(safeMediaSrc(meta.data))}" preload="none"></audio>` : ""}<span class="play"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></span><span class="wave">${Array.from({length:22},(_,i)=>`<i style="height:${20+Math.abs(Math.sin(i*1.3))*70|0}%"></i>`).join("")}</span><span class="dur">${escapeHtml(meta.dur||"0:08")}</span></div>`;
@@ -1876,8 +1876,8 @@ video.media-real { max-height: 300px; }
       inner = `<div class="txt">${escapeHtml(m.body)}</div>`;
     }
     const rk = m.reactions ? Object.values(m.reactions) : [];
-    const reactChip = rk.length ? `<div class="reactions">${[...new Set(rk)].join("")}${rk.length > 1 ? `<b>${rk.length}</b>` : ""}</div>` : "";
-    return `<div class="bubble ${out ? "out" : "in"}" data-id="${m.id}">${reply}${inner}${foot}${reactChip}</div>`;
+    const reactChip = rk.length ? `<div class="reactions">${[...new Set(rk)].map(escapeHtml).join("")}${rk.length > 1 ? `<b>${rk.length}</b>` : ""}</div>` : "";
+    return `<div class="bubble ${out ? "out" : "in"}" data-id="${escapeHtml(m.id)}">${reply}${inner}${foot}${reactChip}</div>`;
   }
   let currentMsgs = [];   // messages of the open thread (full history, client-side)
   let replyTo = null;     // { id, name, snippet } quoted on the next send
@@ -2480,8 +2480,8 @@ video.media-real { max-height: 300px; }
       const missed = !out && (c.status === "declined" || c.status === "ringing");
       const arrow = missed ? "#ef4444" : (out ? "var(--accent)" : "#31a24c");
       const path = out ? "M5 18.59L6.41 20 18 8.41V15h2V5H10v2h6.59z" : "M20 5.41L18.59 4 7 15.59V9H5v10h10v-2H8.41z";
-      return `<div class="chat-row" data-callother="${otherId}" data-calltype="${c.type || 'audio'}">
-        <div class="avatar" style="width:48px;height:48px;font-size:18px;background:${color}">${avatar}</div>
+      return `<div class="chat-row" data-callother="${escapeHtml(otherId)}" data-calltype="${escapeHtml(c.type || 'audio')}">
+        <div class="avatar" style="width:48px;height:48px;font-size:18px;${avatarStyle({color})}">${escapeHtml(avatar)}</div>
         <div class="meta"><div class="line1"><span class="name" style="${missed ? 'color:var(--danger)' : ''}">${escapeHtml(name)}</span><span class="time">${fmtListTime(tsMillis(c.createdAt))}</span></div>
         <div class="line2"><svg viewBox="0 0 24 24" style="width:16px;height:16px;fill:${arrow}"><path d="${path}"/></svg><span class="snippet">${missed ? 'Missed' : (out ? 'Outgoing' : 'Incoming')} ${c.type === 'video' ? 'video' : 'voice'} call</span></div></div>
         <button class="icon-btn call-back-btn" style="color:var(--accent)"><svg viewBox="0 0 24 24">${c.type === 'video' ? '<path d="M17 10.5V7a1 1 0 00-1-1H4a1 1 0 00-1 1v10a1 1 0 001 1h12a1 1 0 001-1v-3.5l4 4v-11l-4 4z"/>' : '<path d="M6.62 10.79c1.44 2.83 3.76 5.14 6.59 6.59l2.2-2.2c.27-.27.67-.36 1.02-.24 1.12.37 2.33.57 3.57.57a1 1 0 011 1V20a1 1 0 01-1 1A17 17 0 013 4a1 1 0 011-1h3.5a1 1 0 011 1c0 1.25.2 2.45.57 3.57.11.35.03.74-.25 1.02l-2.2 2.2z"/>'}</svg></button>
@@ -2923,6 +2923,7 @@ video.media-real { max-height: 300px; }
   }
   boot();
 })();
+
 
 
 

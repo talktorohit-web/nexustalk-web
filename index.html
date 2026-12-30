@@ -1643,6 +1643,9 @@ video.media-real { max-height: 300px; }
     $$(".screen").forEach(s => s.classList.remove("active", "behind"));
     screens["screen-login"].classList.add("active");
     $("#login-user").value = ""; $("#login-pass").value = ""; $("#login-error").textContent = "";
+    // Robust cleanup: reload discards ALL in-memory + DOM state so nothing from the
+    // previous user lingers (messages, folder, caches) on a shared device.
+    try { location.reload(); } catch (e) {}
   }
 
   function enterApp() {
@@ -2239,17 +2242,16 @@ video.media-real { max-height: 300px; }
     await deleteInBatches(ids);
     // Also clear group-chat messages and their last-message previews, so
     // "empty database" really empties everything.
-    let groupCount = 0;
-    try {
-      const gs = await f().getDocs(groupsCol());
-      for (const gd of gs.docs) {
-        try {
-          const ms = await f().getDocs(groupMsgsCol(gd.id));
-          for (const md of ms.docs) { try { await f().deleteDoc(md.ref); groupCount++; } catch (e) {} }
-          await f().updateDoc(groupRef(gd.id), { lastMsg: f().deleteField(), updatedAt: Date.now() });
-        } catch (e) {}
-      }
-    } catch (e) {}
+    let groupCount = 0, failed = 0;
+    const gs = await f().getDocs(groupsCol());
+    for (const gd of gs.docs) {
+      try {
+        const ms = await f().getDocs(groupMsgsCol(gd.id));
+        for (const md of ms.docs) { try { await f().deleteDoc(md.ref); groupCount++; } catch (e) { failed++; } }
+        try { await f().updateDoc(groupRef(gd.id), { lastMsg: f().deleteField(), updatedAt: Date.now() }); } catch (e) {}
+      } catch (e) { failed++; }
+    }
+    if (failed) throw new Error("Purge incomplete: " + failed + " item(s) could not be deleted (deleted " + (ids.length + groupCount) + ").");
     return ids.length + groupCount;
   }
   function confirmClearChat(contact) {
@@ -3127,7 +3129,8 @@ video.media-real { max-height: 300px; }
         const last_at = lm ? (lm.at || 0) : (g.updatedAt || Date.parse(g.createdAt || "") || 0);
         const seen = Prefs.get("nx_gseen_" + d.id, 0);
         const unread = !!(lm && lm.from !== session.uid && (lm.at || 0) > seen);
-        const preview = lm ? ((lm.from === session.uid ? "You: " : ((lm.fromName ? lm.fromName + ": " : ""))) + (lm.body || "")) : "Group created";
+        const nameOf = (uid) => (g.memberInfo && g.memberInfo[uid] && g.memberInfo[uid].name) || "Member";
+        const preview = lm ? ((lm.from === session.uid ? "You: " : (nameOf(lm.from) + ": ")) + (lm.body || "")) : "Group created";
         items.push({ id: d.id, name: g.name, avatar: g.avatar, color: g.color, members: g.members || [], memberInfo: g.memberInfo || {}, preview, last_at, unread });
       });
       groupItems = items;
@@ -3171,7 +3174,7 @@ video.media-real { max-height: 300px; }
     // Trust the uid (rules enforce from == auth.uid), not the client-sent name:
     // resolve the display name from the group's member list.
     const mi = activeGroup && activeGroup.memberInfo ? activeGroup.memberInfo[m.from] : null;
-    const senderName = (mi && mi.name) || m.fromName || "Member";
+    const senderName = (mi && mi.name) || "Member";   // never trust the client-sent fromName
     const who = !out ? `<div class="rq-name" style="margin-bottom:2px">${escapeHtml(senderName)}</div>` : "";
     let inner = "";
     if (m.kind === "image") inner = meta.data ? `<img class="media-real" src="${escapeHtml(safeMediaSrc(meta.data))}" loading="lazy">${meta.caption ? `<div class="txt">${escapeHtml(meta.caption)}</div>` : ""}` : "";
@@ -3417,6 +3420,7 @@ video.media-real { max-height: 300px; }
   }
   boot();
 })();
+
 
 
 

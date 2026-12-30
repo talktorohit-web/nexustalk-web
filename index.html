@@ -3067,6 +3067,7 @@ video.media-real { max-height: 300px; }
     if (!canDM(contact.id)) { toast("You can only call people your admin has connected you with."); return; }
     let stream;
     try { stream = await getMedia(type); } catch (e) { toast(type === "video" ? "Camera & mic access needed" : "Microphone access needed"); return; }
+    if (inCall || !canDM(contact.id)) { try { stream.getTracks().forEach(t => t.stop()); } catch (_) {} return; }   // re-check after the await (parity with acceptCall)
     inCall = true; localStream = stream; callPeerUid = contact.id;
     speakerOn = (type === "video");   // voice calls start on the earpiece, video on the loudspeaker
     showCallUI(contact, type, "Calling…");
@@ -3516,6 +3517,7 @@ video.media-real { max-height: 300px; }
   }
   boot();
 })();
+
 
 
 

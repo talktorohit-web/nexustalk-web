@@ -1584,19 +1584,24 @@ video.media-real { max-height: 300px; }
       adminUids = new Set(Object.keys(usersCache).filter(u => usersCache[u].role === "admin"));
       return usersCache;
     }
-    const cache = {}; adminUids = new Set(); linkedUids = new Set();
+    const g0 = linksGen;                                     // snapshot of the links generation at entry
+    const cache = {}; const nextAdmins = new Set(); const nextLinked = new Set();
     cache[session.uid] = session.user;                       // my own profile stays available
     try {                                                    // every admin (rule allows reading admin docs)
       const aq = await f().getDocs(f().query(usersCol(), f().where("role", "==", "admin")));
-      aq.forEach(d => { cache[d.id] = d.data(); adminUids.add(d.id); });
+      aq.forEach(d => { cache[d.id] = d.data(); nextAdmins.add(d.id); });
     } catch (e) { console.warn("admins load failed", e); }
     try {                                                    // my granted 1:1 links → fetch each linked profile
       const lq = await f().getDocs(f().query(linksCol(), f().where("users", "array-contains", session.uid)));
       const others = [];
-      lq.forEach(d => { const us = d.data().users || []; const o = us[0] === session.uid ? us[1] : us[0]; if (o) { linkedUids.add(o); others.push(o); } });
+      lq.forEach(d => { const us = d.data().users || []; const o = us[0] === session.uid ? us[1] : us[0]; if (o) { nextLinked.add(o); others.push(o); } });
       await Promise.all(others.map(async (o) => { try { const s = await f().getDoc(uref(o)); if (s.exists()) cache[o] = s.data(); } catch (e) {} }));
     } catch (e) { console.warn("links load failed", e); }
+    adminUids = nextAdmins;
     usersCache = cache;
+    // Only commit linkedUids if no newer links event fired while we awaited — the live
+    // snapshot (which bumps linksGen) always wins over a stale refresh.
+    if (g0 === linksGen) linkedUids = nextLinked;
     return usersCache;
   }
   // May I start / continue a 1:1 with this uid?
@@ -1689,31 +1694,50 @@ video.media-real { max-height: 300px; }
   // Watch my admin-granted links LIVE (non-admins only). When an admin connects or
   // disconnects me, linkedUids/canDM update immediately — a new contact becomes
   // reachable, and a revoked one disappears — without needing to sign in again.
-  let linksUnsub = null;
+  let linksUnsub = null, linksGen = 0;   // generation counter: the live snapshot is the authority on linkedUids
   function stopLinksListener() { if (linksUnsub) { linksUnsub(); linksUnsub = null; } }
+  // Clean teardown of the open 1:1 chat, shared by the back button and forced exits,
+  // so nothing (thread, typing, a half-recorded voice note, composer text) lingers.
+  function leaveChat() {
+    try { closeEmoji(); } catch (e) {}
+    try { closeChatSearch(); } catch (e) {}
+    try { if (recording) stopRecording(false); } catch (e) {}
+    try { clearContext(); } catch (e) {}
+    try { clearTyping(); } catch (e) {}
+    try { stopChatMeta(); } catch (e) {}
+    try { stopThreadListener(); } catch (e) {}
+    const inp = $("#msg-input"); if (inp) { inp.value = ""; inp.style.height = "auto"; }
+    try { updateSendIcon(); } catch (e) {}
+    activeContact = null; currentMsgs = [];
+    try { const mc = $("#messages"); if (mc) mc.innerHTML = ""; } catch (e) {}
+  }
+  // Enforce the link gate against current client state: drop any call and leave any
+  // open chat with a peer I'm no longer allowed to talk to. Called from both the
+  // links snapshot and its error handler (fail closed).
+  function enforceLinkAccess() {
+    if (inCall && callPeerUid && !canDM(callPeerUid)) { try { hangUp(true); } catch (e) {} }
+    if (activeContact && !canDM(activeContact.id)) {
+      leaveChat();
+      if (navStack[navStack.length - 1] === "screen-chat") { try { show("screen-chats", { back: true }); } catch (e) {} }
+      toast("Your access to this conversation was removed.");
+    }
+  }
   function startLinksListener() {
     stopLinksListener();
     if (!session || isAdminSession()) return;
     try {
       const lq = f().query(linksCol(), f().where("users", "array-contains", session.uid));
       linksUnsub = f().onSnapshot(lq, async (snap) => {
-        // Rebuild the allowed set synchronously from THIS snapshot and swap it in
-        // atomically, so canDM() is correct the instant a link changes.
+        // The snapshot is authoritative: rebuild linkedUids synchronously from it and
+        // bump the generation so any in-flight refreshContacts() can't clobber it.
+        linksGen++;
         const next = new Set();
         snap.forEach(d => { const us = d.data().users || []; const o = us[0] === session.uid ? us[1] : us[0]; if (o) next.add(o); });
         linkedUids = next;
-        // If I'm currently viewing a chat I'm no longer allowed, leave it immediately.
-        if (activeContact && !canDM(activeContact.id)) {
-          try { if (inCall) hangUp(true); } catch (e) {}
-          try { stopThreadListener(); stopChatMeta(); clearTyping(); } catch (e) {}
-          activeContact = null; currentMsgs = [];
-          try { const mc = $("#messages"); if (mc) mc.innerHTML = ""; } catch (e) {}
-          if (navStack[navStack.length - 1] === "screen-chat") { try { show("screen-chats", { back: true }); } catch (e) {} }
-          toast("Your access to this conversation was removed.");
-        }
-        await refreshContacts();   // refresh cached profiles for the contact list
+        enforceLinkAccess();
+        await refreshContacts();   // refresh cached profiles (its linkedUids write is generation-guarded)
         try { paintChatList($("#search-input") ? $("#search-input").value : ""); } catch (e) {}
-      }, (e) => { linkedUids = new Set(); });   // fail CLOSED if the links listener errors
+      }, (e) => { linksGen++; linkedUids = new Set(); enforceLinkAccess(); });   // fail CLOSED on listener error
     } catch (e) {}
   }
   async function startConversationsListener(fallback) {
@@ -2882,7 +2906,7 @@ video.media-real { max-height: 300px; }
     $("#btn-admin-enter").addEventListener("click", openAdmin);
     $("#admin-enter-row").addEventListener("click", openAdmin);
     $("#admin-back").addEventListener("click", () => show("screen-chats", { back: true }));
-    $("#chat-back").addEventListener("click", () => { closeEmoji(); closeChatSearch(); if (recording) stopRecording(false); clearContext(); clearTyping(); stopChatMeta(); input.value = ""; input.style.height = "auto"; updateSendIcon(); stopThreadListener(); activeContact = null; show("screen-chats", { back: true }); });
+    $("#chat-back").addEventListener("click", () => { leaveChat(); show("screen-chats", { back: true }); });
     $("#btn-voice-call").addEventListener("click", () => { if (activeContact) startCall(activeContact, "audio"); });
     $("#btn-video-call").addEventListener("click", () => { if (activeContact) startCall(activeContact, "video"); });
     $("#btn-chat-menu").addEventListener("click", openChatMenu);
@@ -2946,7 +2970,7 @@ video.media-real { max-height: 300px; }
   let pc = null, localStream = null, remoteStream = null;
   let callRef = null, callUnsubs = [], callTimer = null, incomingUnsub = null;
   let handledCalls = new Set();
-  let inCall = false;
+  let inCall = false, callPeerUid = null;   // uid of the other party in the current call
   const callsCol = () => f().collection(FB.db, "calls");
 
   function callTeardown() {
@@ -2959,7 +2983,7 @@ video.media-real { max-height: 300px; }
     const cs = $("#call-screen"); cs.classList.remove("open", "video-on");
     $("#call-mute").classList.remove("off"); $("#call-camera").classList.remove("off"); $("#call-speaker").classList.remove("off", "on");
     speakerOn = false; facing = "user";
-    callRef = null; inCall = false;
+    callRef = null; inCall = false; callPeerUid = null;
   }
   function startCallTimer() {
     if (callTimer) return;
@@ -3043,7 +3067,7 @@ video.media-real { max-height: 300px; }
     if (!canDM(contact.id)) { toast("You can only call people your admin has connected you with."); return; }
     let stream;
     try { stream = await getMedia(type); } catch (e) { toast(type === "video" ? "Camera & mic access needed" : "Microphone access needed"); return; }
-    inCall = true; localStream = stream;
+    inCall = true; localStream = stream; callPeerUid = contact.id;
     speakerOn = (type === "video");   // voice calls start on the earpiece, video on the loudspeaker
     showCallUI(contact, type, "Calling…");
     pc = makePeer(await getIceConfig()); attachStreams();
@@ -3072,9 +3096,11 @@ video.media-real { max-height: 300px; }
   }
   async function acceptCall(d, callId) {
     hideIncoming(); if (inCall) return;
+    if (!canDM(d.caller)) { toast("You're not connected with this caller."); return; }   // revoked-caller guard
     const type = d.type; let stream;
     try { stream = await getMedia(type); } catch (e) { toast("Access needed to answer"); try { f().updateDoc(f().doc(callsCol(), callId), { status: "declined" }); } catch (_) {} return; }
-    inCall = true; localStream = stream;
+    if (!canDM(d.caller)) { try { stream.getTracks().forEach(t => t.stop()); } catch (_) {} return; }   // re-check after the await
+    inCall = true; localStream = stream; callPeerUid = d.caller;
     speakerOn = (type === "video");   // voice calls start on the earpiece, video on the loudspeaker
     showCallUI(callerDisplay(d), type, "Connecting…");
     pc = makePeer(await getIceConfig()); attachStreams();
@@ -3473,9 +3499,11 @@ video.media-real { max-height: 300px; }
     FB.authMod.onAuthStateChanged(FB.auth, async (u) => {
       // If a logout was in progress, force sign-out and refuse to restore the session.
       let forced = false; try { forced = localStorage.getItem("nx_forcelogout") === "1"; } catch (e) {}
-      if (forced && !loginInProgress) {
-        // Keep the flag set until sign-out truly succeeds (or there's no user left),
-        // so a failed signOut can't leave a restorable session — every reload retries.
+      if (forced) {
+        // While the force-logout flag is set we NEVER fall through to session restore.
+        // If a login is establishing the real session, let doLogin own it; otherwise
+        // sign out and keep the flag until that truly succeeds (every reload retries).
+        if (loginInProgress) return;
         if (u) { try { await FB.authMod.signOut(FB.auth); } catch (e) { return; } }
         try { localStorage.removeItem("nx_forcelogout"); } catch (e) {}
         return;
@@ -3488,6 +3516,7 @@ video.media-real { max-height: 300px; }
   }
   boot();
 })();
+
 
 
 

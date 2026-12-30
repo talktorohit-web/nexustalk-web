@@ -1608,32 +1608,41 @@ video.media-real { max-height: 300px; }
       .map(uid => pubUser(uid, usersCache[uid]));
   }
 
+  let loginInProgress = false;   // guards boot()'s force-logout from killing a fresh login
   async function doLogin(username, password) {
     const email = emailFor(username);
-    // A deliberate login clears any pending force-logout flag so boot() won't
-    // sign this fresh session straight back out.
-    try { localStorage.removeItem("nx_forcelogout"); } catch (e) {}
-    let cred;
+    loginInProgress = true;
     try {
-      cred = await FB.authMod.signInWithEmailAndPassword(FB.auth, email, password);
-    } catch (e) {
-      return { ok: false, error: "Invalid username or password." };
+      let cred;
+      try {
+        cred = await FB.authMod.signInWithEmailAndPassword(FB.auth, email, password);
+      } catch (e) {
+        return { ok: false, error: "Invalid username or password." };   // leave force-logout flag set on failure
+      }
+      // Sign-in succeeded: the persisted user is now the one we want, so it's safe
+      // to clear any pending force-logout flag.
+      try { localStorage.removeItem("nx_forcelogout"); } catch (e) {}
+      const uid = cred.user.uid;
+      let profile = await fetchProfile(uid);
+      // Bootstrap: the admin account (created in the console) gets its profile on first login.
+      if (!profile && email === ADMIN_EMAIL) {
+        const p = { username: "admin", role: "admin", name: "Administrator", avatar: "🛡️", color: "#7c3aed", bio: "System Admin", status: "active", created: new Date().toISOString().slice(0,10) };
+        await f().setDoc(uref(uid), p);
+        profile = p;
+      }
+      if (!profile) { await FB.authMod.signOut(FB.auth); return { ok: false, error: "No profile for this account. Contact your admin." }; }
+      if (profile.status === "revoked") { await FB.authMod.signOut(FB.auth); return { ok: false, error: "This account has been revoked. Contact your admin." }; }
+      session = { uid, user: pubUser(uid, profile) };
+      await setupCrypto(uid, profile, password);   // unwrap/generate E2E keys (password available here)
+      return { ok: true };
+    } finally {
+      loginInProgress = false;
     }
-    const uid = cred.user.uid;
-    let profile = await fetchProfile(uid);
-    // Bootstrap: the admin account (created in the console) gets its profile on first login.
-    if (!profile && email === ADMIN_EMAIL) {
-      const p = { username: "admin", role: "admin", name: "Administrator", avatar: "🛡️", color: "#7c3aed", bio: "System Admin", status: "active", created: new Date().toISOString().slice(0,10) };
-      await f().setDoc(uref(uid), p);
-      profile = p;
-    }
-    if (!profile) { await FB.authMod.signOut(FB.auth); return { ok: false, error: "No profile for this account. Contact your admin." }; }
-    if (profile.status === "revoked") { await FB.authMod.signOut(FB.auth); return { ok: false, error: "This account has been revoked. Contact your admin." }; }
-    session = { uid, user: pubUser(uid, profile) };
-    await setupCrypto(uid, profile, password);   // unwrap/generate E2E keys (password available here)
-    return { ok: true };
   }
   async function logout() {
+    // Set the flag BEFORE any teardown so an interrupted logout still refuses to
+    // restore the session on the next load.
+    try { localStorage.setItem("nx_forcelogout", "1"); } catch (e) {}
     stopListeners();
     hangUp(true); stopIncoming(); stopPresence(); handledCalls = new Set();
     if (session) { try { await KeyStore.del(session.uid); } catch (e) {} }   // drop device key on explicit logout
@@ -1650,7 +1659,6 @@ video.media-real { max-height: 300px; }
     // previous user lingers (messages, folder, caches) on a shared device. The flag
     // guarantees boot() force-signs-out and refuses session restore even if the
     // signOut above failed to clear Firebase's persisted auth.
-    try { localStorage.setItem("nx_forcelogout", "1"); } catch (e) {}
     try { location.reload(); } catch (e) {}
   }
 
@@ -1688,10 +1696,24 @@ video.media-real { max-height: 300px; }
     if (!session || isAdminSession()) return;
     try {
       const lq = f().query(linksCol(), f().where("users", "array-contains", session.uid));
-      linksUnsub = f().onSnapshot(lq, async () => {
-        await refreshContacts();
+      linksUnsub = f().onSnapshot(lq, async (snap) => {
+        // Rebuild the allowed set synchronously from THIS snapshot and swap it in
+        // atomically, so canDM() is correct the instant a link changes.
+        const next = new Set();
+        snap.forEach(d => { const us = d.data().users || []; const o = us[0] === session.uid ? us[1] : us[0]; if (o) next.add(o); });
+        linkedUids = next;
+        // If I'm currently viewing a chat I'm no longer allowed, leave it immediately.
+        if (activeContact && !canDM(activeContact.id)) {
+          try { if (inCall) hangUp(true); } catch (e) {}
+          try { stopThreadListener(); stopChatMeta(); clearTyping(); } catch (e) {}
+          activeContact = null; currentMsgs = [];
+          try { const mc = $("#messages"); if (mc) mc.innerHTML = ""; } catch (e) {}
+          if (navStack[navStack.length - 1] === "screen-chat") { try { show("screen-chats", { back: true }); } catch (e) {} }
+          toast("Your access to this conversation was removed.");
+        }
+        await refreshContacts();   // refresh cached profiles for the contact list
         try { paintChatList($("#search-input") ? $("#search-input").value : ""); } catch (e) {}
-      }, (e) => {});
+      }, (e) => { linkedUids = new Set(); });   // fail CLOSED if the links listener errors
     } catch (e) {}
   }
   async function startConversationsListener(fallback) {
@@ -3451,7 +3473,7 @@ video.media-real { max-height: 300px; }
     FB.authMod.onAuthStateChanged(FB.auth, async (u) => {
       // If a logout was in progress, force sign-out and refuse to restore the session.
       let forced = false; try { forced = localStorage.getItem("nx_forcelogout") === "1"; } catch (e) {}
-      if (forced) {
+      if (forced && !loginInProgress) {
         // Keep the flag set until sign-out truly succeeds (or there's no user left),
         // so a failed signOut can't leave a restorable session — every reload retries.
         if (u) { try { await FB.authMod.signOut(FB.auth); } catch (e) { return; } }
@@ -3466,6 +3488,7 @@ video.media-real { max-height: 300px; }
   }
   boot();
 })();
+
 
 
 

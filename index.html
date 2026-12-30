@@ -1546,6 +1546,18 @@ video.media-real { max-height: 300px; }
   const uref = (uid) => f().doc(FB.db, "users", uid);
   const usersCol = () => f().collection(FB.db, "users");
   const msgsCol = () => f().collection(FB.db, "messages");
+  const linksCol = () => f().collection(FB.db, "links");
+  const linkRef = (a, b) => f().doc(FB.db, "links", pairKey(a, b));
+  const groupsCol = () => f().collection(FB.db, "groups");
+  const groupRef = (gid) => f().doc(FB.db, "groups", gid);
+  const groupMsgsCol = (gid) => f().collection(FB.db, "groups", gid, "messages");
+  const vaultCol = () => f().collection(FB.db, "users", session.uid, "vault");
+  const vaultRef = (id) => f().doc(FB.db, "users", session.uid, "vault", id);
+
+  // Access control: who this user is allowed to see / talk to 1:1.
+  let linkedUids = new Set();   // uids an admin has connected me to (non-admin only)
+  let adminUids = new Set();    // every admin account (always reachable by everyone)
+  let myGroups = [];            // groups I'm a member of (or all, if I'm the admin)
 
   async function fetchProfile(uid) {
     const snap = await f().getDoc(uref(uid));
@@ -1556,6 +1568,41 @@ video.media-real { max-height: 300px; }
     usersCache = {};
     q.forEach(d => usersCache[d.id] = d.data());
     return usersCache;
+  }
+  const isAdminSession = () => !!(session && session.user && session.user.role === "admin");
+  // Build the directory the CURRENT user is allowed to see.
+  //  • Admin: the whole user list (unchanged — admins see everyone).
+  //  • Regular user: every admin (always reachable) + the users an admin has
+  //    linked them to. A blanket scan would now be denied by the security rules,
+  //    so we assemble the directory from the /links edges instead.
+  async function refreshContacts() {
+    if (isAdminSession()) {
+      await refreshUsersCache();
+      adminUids = new Set(Object.keys(usersCache).filter(u => usersCache[u].role === "admin"));
+      return usersCache;
+    }
+    const cache = {}; adminUids = new Set(); linkedUids = new Set();
+    cache[session.uid] = session.user;                       // my own profile stays available
+    try {                                                    // every admin (rule allows reading admin docs)
+      const aq = await f().getDocs(f().query(usersCol(), f().where("role", "==", "admin")));
+      aq.forEach(d => { cache[d.id] = d.data(); adminUids.add(d.id); });
+    } catch (e) { console.warn("admins load failed", e); }
+    try {                                                    // my granted 1:1 links → fetch each linked profile
+      const lq = await f().getDocs(f().query(linksCol(), f().where("users", "array-contains", session.uid)));
+      const others = [];
+      lq.forEach(d => { const us = d.data().users || []; const o = us[0] === session.uid ? us[1] : us[0]; if (o) { linkedUids.add(o); others.push(o); } });
+      await Promise.all(others.map(async (o) => { try { const s = await f().getDoc(uref(o)); if (s.exists()) cache[o] = s.data(); } catch (e) {} }));
+    } catch (e) { console.warn("links load failed", e); }
+    usersCache = cache;
+    return usersCache;
+  }
+  // May I start / continue a 1:1 with this uid?
+  function canDM(uid) { return isAdminSession() || adminUids.has(uid) || linkedUids.has(uid); }
+  // Active contacts I'm allowed to start a NEW 1:1 chat with (excludes me).
+  function dmContacts() {
+    return Object.keys(usersCache)
+      .filter(uid => uid !== session.uid && usersCache[uid] && usersCache[uid].status === "active")
+      .map(uid => pubUser(uid, usersCache[uid]));
   }
 
   async function doLogin(username, password) {
@@ -1585,6 +1632,7 @@ video.media-real { max-height: 300px; }
     hangUp(true); stopIncoming(); stopPresence(); handledCalls = new Set();
     if (session) { try { await KeyStore.del(session.uid); } catch (e) {} }   // drop device key on explicit logout
     myPrivKey = null; myPubB64 = null; for (const k in convKeyCache) delete convKeyCache[k];
+    vaultKeyCache = null; activeGroup = null; groupItems = []; groupMsgs = []; linkedUids = new Set(); adminUids = new Set();
     try { await FB.authMod.signOut(FB.auth); } catch (e) {}
     session = null; activeContact = null;
     navStack = ["screen-login"];
@@ -1620,7 +1668,8 @@ video.media-real { max-height: 300px; }
   async function startConversationsListener(fallback) {
     if (!session) return;
     stopConversationsListener();
-    await refreshUsersCache();
+    await refreshContacts();
+    startGroupsListener();
     // Scan only the most-recent messages to build the chat list, instead of the whole
     // history — this is what stops the app from getting slower as messages pile up.
     const q = fallback
@@ -1663,21 +1712,37 @@ video.media-real { max-height: 300px; }
   function paintChatList(filter = "") {
     const list = $("#chat-list"); if (!list) return;
     const fl = filter.trim().toLowerCase();
-    let rows = convItems;
-    if (fl) rows = rows.filter(it => it.contact.name.toLowerCase().includes(fl) || (it.body || "").toLowerCase().includes(fl));
-    if (!convItems.length) { list.innerHTML = `<div class="empty-state"><div class="big">💬</div><div>No conversations yet</div><div style="font-size:13px">Tap + to start a chat</div></div>`; return; }
+    // Merge 1:1 conversations and group chats into one list, newest first.
+    const groupRows = groupItems.map(g => ({
+      isGroup: true, id: g.id, name: g.name, avatar: g.avatar || "👥", color: g.color || "#6366f1",
+      body: g.preview, last_at: g.last_at, unread: g.unread ? 1 : 0,
+    }));
+    const dmRows = convItems.map(it => ({
+      isGroup: false, id: it.contact.id, contact: it.contact, name: it.contact.name,
+      avatar: it.contact.avatar, color: it.contact.color,
+      body: snippetOf(it), last_at: it.last_at, unread: it.unread || 0,
+      outgoing: it.sender_id === session.uid,
+    }));
+    let rows = groupRows.concat(dmRows).sort((a, b) => b.last_at - a.last_at);
+    if (fl) rows = rows.filter(it => it.name.toLowerCase().includes(fl) || (it.body || "").toLowerCase().includes(fl));
+    if (!groupRows.length && !dmRows.length) { list.innerHTML = `<div class="empty-state"><div class="big">💬</div><div>No conversations yet</div><div style="font-size:13px">Tap + to start a chat</div></div>`; return; }
     if (!rows.length) { list.innerHTML = `<div class="empty-state"><div class="big">🔍</div><div>No chats found</div></div>`; return; }
     list.innerHTML = rows.map(it => {
-      const c = it.contact, outgoing = it.sender_id === session.uid;
-      return `<div class="chat-row ${it.unread ? "unread" : ""}" data-chat="${escapeHtml(c.id)}">
-        <div class="avatar" style="${avatarStyle(c)}">${escapeHtml(c.avatar)}</div>
+      const badge = it.unread ? `<span class="badge">${it.isGroup ? "" : it.unread}</span>` : "";
+      const ticks = (!it.isGroup && it.outgoing) ? tickSVG(it.unread ? "delivered" : "read") : "";
+      const tag = it.isGroup ? `<span class="pill-status" style="background:color-mix(in srgb,#6366f1 20%,transparent);color:#6366f1;margin-left:6px">Group</span>` : "";
+      return `<div class="chat-row ${it.unread ? "unread" : ""}" data-${it.isGroup ? "group" : "chat"}="${escapeHtml(it.id)}">
+        <div class="avatar" style="background:${escapeHtml(it.color || "#888")}">${escapeHtml(it.avatar || "👤")}</div>
         <div class="meta">
-          <div class="line1"><span class="name">${escapeHtml(c.name)}</span><span class="time">${fmtListTime(it.last_at)}</span></div>
-          <div class="line2">${outgoing ? tickSVG(it.unread ? "delivered" : "read") : ""}<span class="snippet">${escapeHtml(snippetOf(it))}</span>${it.unread ? `<span class="badge">${it.unread}</span>` : ""}</div>
+          <div class="line1"><span class="name">${escapeHtml(it.name)}${tag}</span><span class="time">${it.last_at ? fmtListTime(it.last_at) : ""}</span></div>
+          <div class="line2">${ticks}<span class="snippet">${escapeHtml(it.body || "")}</span>${badge}</div>
         </div></div>`;
     }).join("");
-    $$(".chat-row", list).forEach(r => r.addEventListener("click", () => {
-      const it = convItems.find(x => x.contact.id === r.dataset.chat); openChat(it.contact);
+    $$(".chat-row[data-chat]", list).forEach(r => r.addEventListener("click", () => {
+      const it = convItems.find(x => x.contact.id === r.dataset.chat); if (it) openChat(it.contact);
+    }));
+    $$(".chat-row[data-group]", list).forEach(r => r.addEventListener("click", () => {
+      const g = groupItems.find(x => x.id === r.dataset.group); if (g) openGroup(g);
     }));
   }
 
@@ -1967,7 +2032,7 @@ video.media-real { max-height: 300px; }
     } catch (e) { toast("Couldn't send message."); }
   }
 
-  function stopListeners() { stopThreadListener(); stopConversationsListener(); stopChatMeta(); }
+  function stopListeners() { stopThreadListener(); stopConversationsListener(); stopChatMeta(); stopGroupsListener(); stopGroupThread(); }
 
   // ============================================================
   //  Composer (unchanged UI behaviour)
@@ -2211,7 +2276,8 @@ video.media-real { max-height: 300px; }
       <div class="react-row">${["👍","❤️","😂","😮","😢","🙏"].map(e => `<button class="react-btn" data-r="${e}">${e}</button>`).join("")}</div>
       <div class="msg-menu">
         <button class="msg-act" data-a="reply"><span class="ma-ic">↩︎</span>Reply</button>
-        ${m.body ? `<button class="msg-act" data-a="copy"><span class="ma-ic">⧉</span>Copy text</button>` : ""}
+        ${m.body && m.kind === "text" ? `<button class="msg-act" data-a="copy"><span class="ma-ic">⧉</span>Copy text</button>` : ""}
+        ${(["image","video","doc"].includes(m.kind) && m.meta && m.meta.data) || (m.kind === "text" && m.body) ? `<button class="msg-act" data-a="save"><span class="ma-ic">📁</span>Save to my folder</button>` : ""}
         ${canEdit ? `<button class="msg-act" data-a="edit"><span class="ma-ic">✏️</span>Edit</button>` : ""}
         <button class="msg-act danger" data-a="delme"><span class="ma-ic">🗑</span>Delete for me</button>
         ${m.mine ? `<button class="msg-act danger" data-a="delall"><span class="ma-ic">🗑</span>Delete for everyone</button>` : ""}
@@ -2223,6 +2289,7 @@ video.media-real { max-height: 300px; }
           const a = btn.dataset.a; closeModal();
           if (a === "reply") startReply(m);
           else if (a === "copy") { copyText(m.body); toast("Copied"); }
+          else if (a === "save") saveToVault(m);
           else if (a === "edit") startEdit(m);
           else if (a === "delme") deleteForMe(m);
           else if (a === "delall") confirmDeleteEveryone(m);
@@ -2533,16 +2600,19 @@ video.media-real { max-height: 300px; }
           <div class="uc-user">@${escapeHtml(u.username)} · <span class="pill-status ${u.status}">${u.status}</span></div>
         </div>
         <div class="uc-actions">
+          ${u.role !== "admin" ? `<button data-act="conn" title="Connections (who they can talk to)"><svg viewBox="0 0 24 24"><path d="M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5s-3 1.34-3 3 1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z"/></svg></button>` : ""}
           <button data-act="edit" title="Edit name"><svg viewBox="0 0 24 24"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1 1 0 000-1.41l-2.34-2.34a1 1 0 00-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg></button>
           <button data-act="copy" title="Copy login note"><svg viewBox="0 0 24 24"><path d="M16 1H4a2 2 0 00-2 2v14h2V3h12V1zm3 4H8a2 2 0 00-2 2v14a2 2 0 002 2h11a2 2 0 002-2V7a2 2 0 00-2-2zm0 16H8V7h11v14z"/></svg></button>
           <button data-act="toggle" class="${u.status==='active'?'danger':''}" title="${u.status==='active'?'Revoke':'Restore'}">${u.status==='active'?'<svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 100 20 10 10 0 000-20zm0 18a8 8 0 01-6.32-12.9L16.9 18.32A7.95 7.95 0 0112 20zm6.32-3.1L7.1 5.68A8 8 0 0118.32 16.9z"/></svg>':'<svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>'}</button>
         </div>
       </div>`).join("");
     $$(".user-card").forEach(card => { const uid = card.dataset.u; $$("[data-act]", card).forEach(b => b.addEventListener("click", () => adminAction(b.dataset.act, uid))); });
+    renderGroupsAdmin();
   }
   function adminById(uid) { return adminUsers.find(u => u.id === uid); }
   async function adminAction(act, uid) {
     const u = adminById(uid); if (!u) return;
+    if (act === "conn") { openConnections(u); return; }
     if (act === "copy") { copyText(credSnippet(u)); toast("Login note copied"); }
     else if (act === "edit") {
       openModal(`<h3>Edit user</h3><div class="msub">Update <b>@${escapeHtml(u.username)}</b>'s display name.</div>
@@ -2559,6 +2629,103 @@ video.media-real { max-height: 300px; }
       try { await f().updateDoc(uref(uid), { status: u.status === "active" ? "revoked" : "active" }); toast(u.status === "active" ? "Access revoked" : "Access restored"); renderAdmin(); }
       catch (e) { toast("Action failed"); }
     }
+  }
+  // ---------- Admin: 1:1 connections (links) ----------
+  async function openConnections(user) {
+    let linked = new Set();
+    try { const lq = await f().getDocs(f().query(linksCol(), f().where("users", "array-contains", user.id))); lq.forEach(d => { const us = d.data().users || []; const o = us[0] === user.id ? us[1] : us[0]; if (o) linked.add(o); }); }
+    catch (e) { toast("Couldn't load connections"); return; }
+    const others = adminUsers.filter(u => u.id !== user.id && u.role !== "admin");
+    openModal(`<h3>Connections</h3><div class="msub">Choose who <b>${escapeHtml(user.name)}</b> can see and chat with 1:1. Everyone can always reach an admin, so admins aren't listed.</div>
+      <div style="max-height:46vh;overflow:auto">${others.length ? others.map(o => `<label class="list-item" style="border-radius:12px;background:var(--card-2);margin-bottom:8px;cursor:pointer"><div class="avatar" style="width:40px;height:40px;font-size:16px;${avatarStyle(o)}">${escapeHtml(o.avatar)}</div><div class="li-body"><div class="li-t">${escapeHtml(o.name)}</div><div class="li-s">@${escapeHtml(o.username)}</div></div><input type="checkbox" class="conn-chk" data-uid="${escapeHtml(o.id)}" ${linked.has(o.id) ? "checked" : ""} style="width:22px;height:22px"></label>`).join("") : '<div class="msub">No other users to connect yet.</div>'}</div>
+      <div class="modal-actions"><button class="cancel">Done</button></div>`,
+      (root) => $$(".conn-chk", root).forEach(chk => chk.addEventListener("change", async () => {
+        const other = chk.dataset.uid; chk.disabled = true;
+        try {
+          if (chk.checked) await f().setDoc(linkRef(user.id, other), { users: [user.id, other].sort(), by: session.uid, createdAt: Date.now() });
+          else await f().deleteDoc(linkRef(user.id, other));
+          toast(chk.checked ? "Connected" : "Disconnected");
+        } catch (e) { chk.checked = !chk.checked; toast("Couldn't update"); }
+        chk.disabled = false;
+      })));
+  }
+
+  // ---------- Admin: group chats ----------
+  async function renderGroupsAdmin() {
+    let sec = $("#admin-groups-section");
+    if (!sec) {
+      const usersBox = $("#admin-users");
+      sec = document.createElement("div"); sec.id = "admin-groups-section";
+      sec.innerHTML = `<div class="admin-section-title"><h3>Group chats</h3><button class="btn-mini" id="btn-new-group"><svg viewBox="0 0 24 24"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>New group</button></div><div id="admin-groups" style="padding:0 14px"></div>`;
+      usersBox.parentNode.insertBefore(sec, usersBox.nextSibling);
+      $("#btn-new-group", sec).addEventListener("click", openCreateGroup);
+    }
+    let groups = [];
+    try { const q = await f().getDocs(groupsCol()); q.forEach(d => groups.push(Object.assign({ id: d.id }, d.data()))); }
+    catch (e) { $("#admin-groups").innerHTML = `<div class="msub" style="padding:8px 0">Couldn't load groups.</div>`; return; }
+    const box = $("#admin-groups");
+    if (!groups.length) { box.innerHTML = `<div class="msub" style="padding:8px 0">No groups yet. Create one to start a group chat.</div>`; return; }
+    box.innerHTML = groups.map(g => `<div class="user-card" data-g="${escapeHtml(g.id)}"><div class="avatar" style="background:${escapeHtml(g.color || '#6366f1')}">${escapeHtml(g.avatar || '👥')}</div><div class="uc-body"><div class="uc-name">${escapeHtml(g.name)}</div><div class="uc-user">${(g.members || []).length} members</div></div><div class="uc-actions"><button data-gact="edit" title="Manage group"><svg viewBox="0 0 24 24"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25z"/></svg></button></div></div>`).join("");
+    $$("[data-g]", box).forEach(card => { const gid = card.dataset.g; $$("[data-gact]", card).forEach(b => b.addEventListener("click", () => openEditGroup(gid))); });
+  }
+  function groupMemberInfo(members) {
+    const info = {};
+    members.forEach(uid => { const u = adminById(uid) || (uid === session.uid ? session.user : null); if (u) info[uid] = { name: u.name, avatar: u.avatar, color: u.color }; });
+    return info;
+  }
+  function openCreateGroup() {
+    const others = adminUsers.filter(u => u.id !== session.uid && u.status === "active");
+    openModal(`<h3>New group</h3><div class="msub">Create a group chat. You'll be a member and can read &amp; moderate it. Group messages are not end-to-end encrypted.</div>
+      <div class="field"><label>Group name</label><input class="text-input-full" id="g-name" maxlength="40" placeholder="e.g. Team Dispatch"></div>
+      <div class="field"><label>Members</label><div style="max-height:34vh;overflow:auto">${others.map(o => `<label class="list-item" style="border-radius:12px;background:var(--card-2);margin-bottom:8px;cursor:pointer"><div class="avatar" style="width:38px;height:38px;font-size:15px;${avatarStyle(o)}">${escapeHtml(o.avatar)}</div><div class="li-body"><div class="li-t">${escapeHtml(o.name)}</div></div><input type="checkbox" class="gm-chk" data-uid="${escapeHtml(o.id)}" style="width:22px;height:22px"></label>`).join("")}</div></div>
+      <div class="login-error" id="g-err"></div>
+      <div class="modal-actions"><button class="cancel">Cancel</button><button class="confirm">Create group</button></div>`,
+      (root) => $(".confirm", root).addEventListener("click", async () => {
+        const name = $("#g-name", root).value.trim();
+        const sel = $$(".gm-chk", root).filter(c => c.checked).map(c => c.dataset.uid);
+        const err = $("#g-err", root);
+        if (!name) { err.textContent = "Group needs a name."; return; }
+        if (!sel.length) { err.textContent = "Pick at least one member."; return; }
+        const members = Array.from(new Set([session.uid, ...sel]));
+        const btn = $(".confirm", root); btn.disabled = true; btn.textContent = "Creating…";
+        try {
+          await f().addDoc(groupsCol(), { name, avatar: "👥", color: pick(["#6366f1", "#0ea5e9", "#10b981", "#f59e0b", "#e11d63"]), members, memberInfo: groupMemberInfo(members), createdBy: session.uid, createdAt: new Date().toISOString(), updatedAt: Date.now() });
+          closeModal(); toast("Group created"); renderAdmin();
+        } catch (e) { btn.disabled = false; btn.textContent = "Create group"; err.textContent = "Couldn't create group."; }
+      }));
+  }
+  async function openEditGroup(gid) {
+    let g;
+    try { const s = await f().getDoc(groupRef(gid)); if (!s.exists()) { toast("Group not found"); return; } g = s.data(); }
+    catch (e) { toast("Couldn't load group"); return; }
+    const cur = new Set(g.members || []);
+    const candidates = adminUsers.filter(u => u.status === "active" || cur.has(u.id));
+    openModal(`<h3>Manage group</h3>
+      <div class="field"><label>Group name</label><input class="text-input-full" id="eg-name" maxlength="40" value="${escapeHtml(g.name)}"></div>
+      <div class="field"><label>Members</label><div style="max-height:32vh;overflow:auto">${candidates.map(o => `<label class="list-item" style="border-radius:12px;background:var(--card-2);margin-bottom:8px;cursor:pointer"><div class="avatar" style="width:38px;height:38px;font-size:15px;${avatarStyle(o)}">${escapeHtml(o.avatar)}</div><div class="li-body"><div class="li-t">${escapeHtml(o.name)}${o.id === g.createdBy ? " · owner" : ""}</div></div><input type="checkbox" class="egm-chk" data-uid="${escapeHtml(o.id)}" ${cur.has(o.id) ? "checked" : ""} ${o.id === g.createdBy ? "disabled checked" : ""} style="width:22px;height:22px"></label>`).join("")}</div></div>
+      <div class="login-error" id="eg-err"></div>
+      <div class="modal-actions"><button class="cancel">Cancel</button><button class="confirm">Save</button></div>
+      <button class="btn-danger-full" id="eg-del" style="margin-top:10px"><svg viewBox="0 0 24 24"><path d="M6 19a2 2 0 002 2h8a2 2 0 002-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>Delete group</button>`,
+      (root) => {
+        $(".confirm", root).addEventListener("click", async () => {
+          const name = $("#eg-name", root).value.trim(); const err = $("#eg-err", root);
+          if (!name) { err.textContent = "Group needs a name."; return; }
+          let members = $$(".egm-chk", root).filter(c => c.checked).map(c => c.dataset.uid);
+          members = Array.from(new Set([g.createdBy, ...members]));
+          const info = groupMemberInfo(members);
+          members.forEach(uid => { if (!info[uid] && g.memberInfo && g.memberInfo[uid]) info[uid] = g.memberInfo[uid]; });
+          try { await f().updateDoc(groupRef(gid), { name, members, memberInfo: info }); closeModal(); toast("Group updated"); renderAdmin(); }
+          catch (e) { err.textContent = "Couldn't update group."; }
+        });
+        $("#eg-del", root).addEventListener("click", () => {
+          openModal(`<h3>Delete group?</h3><div class="msub">Deletes <b>${escapeHtml(g.name)}</b> for everyone and removes its messages. This can't be undone.</div><div class="modal-actions"><button class="cancel">Cancel</button><button class="confirm" style="background:var(--danger)">Delete</button></div>`,
+            (r2) => $(".confirm", r2).addEventListener("click", async () => { closeModal(); try { await deleteGroupDeep(gid); toast("Group deleted"); renderAdmin(); } catch (e) { toast("Couldn't delete"); } }));
+        });
+      });
+  }
+  async function deleteGroupDeep(gid) {
+    try { const ms = await f().getDocs(groupMsgsCol(gid)); for (const d of ms.docs) { try { await f().deleteDoc(d.ref); } catch (e) {} } } catch (e) {}
+    await f().deleteDoc(groupRef(gid));
   }
   function credSnippet(u) { return `👋 Welcome to NexusTalk!\n\nYour account is ready.\nUsername: ${u.username}\n(Password was set by your admin.)\n\nOpen the app and sign in — no registration needed.`; }
   function copyText(text) { if (navigator.clipboard) navigator.clipboard.writeText(text).catch(() => fallbackCopy(text)); else fallbackCopy(text); }
@@ -2627,12 +2794,18 @@ video.media-real { max-height: 300px; }
     $("#btn-search-toggle").addEventListener("click", () => { const w = $("#search-wrap"); const hidden = w.classList.toggle("hidden"); if (!hidden) $("#search-input").focus(); else { $("#search-input").value = ""; paintChatList(); } });
     $("#search-input").addEventListener("input", e => paintChatList(e.target.value));
     $("#fab-new").addEventListener("click", async () => {
-      await refreshUsersCache();
-      const contacts = Object.keys(usersCache).filter(uid => uid !== session.uid && usersCache[uid].status === "active").map(uid => pubUser(uid, usersCache[uid]));
-      openModal(`<h3>New chat</h3><div class="msub">${contacts.length ? "Start a conversation." : "No other users yet — add some in the Admin panel."}</div>
-        <div>${contacts.map(c=>`<div class="list-item" data-nc="${c.id}" style="border-radius:12px;background:var(--card-2);margin-bottom:8px"><div class="avatar" style="width:44px;height:44px;font-size:18px;${avatarStyle(c)}">${escapeHtml(c.avatar)}</div><div class="li-body"><div class="li-t">${escapeHtml(c.name)}</div><div class="li-s">${escapeHtml(c.bio)}</div></div></div>`).join("")}</div>
+      await refreshContacts();
+      const contacts = dmContacts();
+      const admin = isAdminSession();
+      const emptyMsg = admin ? "No other users yet — add some in the Admin panel." : "No contacts yet. Your admin will connect you to people you can talk to.";
+      openModal(`<h3>New chat</h3><div class="msub">${contacts.length ? "Start a conversation." : emptyMsg}</div>
+        ${admin ? `<button class="btn-mini" id="nc-new-group" style="margin-bottom:10px"><svg viewBox="0 0 24 24"><path d="M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5s-3 1.34-3 3 1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z"/></svg>New group</button>` : ""}
+        <div>${contacts.map(c=>`<div class="list-item" data-nc="${escapeHtml(c.id)}" style="border-radius:12px;background:var(--card-2);margin-bottom:8px"><div class="avatar" style="width:44px;height:44px;font-size:18px;${avatarStyle(c)}">${escapeHtml(c.avatar)}</div><div class="li-body"><div class="li-t">${escapeHtml(c.name)}${adminUids.has(c.id) ? ' <span class="pill-status" style="background:color-mix(in srgb,#7c3aed 20%,transparent);color:#7c3aed">Admin</span>' : ""}</div><div class="li-s">${escapeHtml(c.bio)}</div></div></div>`).join("")}</div>
         <div class="modal-actions"><button class="cancel">Close</button></div>`,
-        (root) => $$("[data-nc]", root).forEach(b => b.addEventListener("click", () => { const c = contacts.find(x=>x.id===b.dataset.nc); closeModal(); openChat(c); })));
+        (root) => {
+          const ng = $("#nc-new-group", root); if (ng) ng.addEventListener("click", () => { closeModal(); openCreateGroup(); });
+          $$("[data-nc]", root).forEach(b => b.addEventListener("click", () => { const c = contacts.find(x=>x.id===b.dataset.nc); closeModal(); openChat(c); }));
+        });
     });
     $("#btn-admin-enter").addEventListener("click", openAdmin);
     $("#admin-enter-row").addEventListener("click", openAdmin);
@@ -2658,6 +2831,15 @@ video.media-real { max-height: 300px; }
       row.innerHTML = `<div class="li-ico" style="background:#0ea5e9"><svg viewBox="0 0 24 24"><path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6a2 2 0 00-2 2v10a2 2 0 002 2h12a2 2 0 002-2V10a2 2 0 00-2-2zM9 6c0-1.66 1.34-3 3-3s3 1.34 3 3v2H9V6z"/></svg></div><div class="li-body"><div class="li-t">Change password</div><div class="li-s">Update your login password</div></div><div class="li-r"><svg viewBox="0 0 24 24"><path d="M8.59 16.59L13.17 12 8.59 7.41 10 6l6 6-6 6z"/></svg></div>`;
       nameRow.parentNode.insertBefore(row, nameRow.nextSibling);
       row.addEventListener("click", openChangePassword);
+    }
+    // Add a "Saved files" row (opens the private folder).
+    const pwRow = $("#edit-password") || $("#edit-name");
+    if (pwRow && !$("#open-saved")) {
+      const row = document.createElement("div");
+      row.className = "list-item"; row.id = "open-saved";
+      row.innerHTML = `<div class="li-ico" style="background:#6366f1"><svg viewBox="0 0 24 24"><path d="M10 4H4a2 2 0 00-2 2v12a2 2 0 002 2h16a2 2 0 002-2V8a2 2 0 00-2-2h-8l-2-2z"/></svg></div><div class="li-body"><div class="li-t">Saved files</div><div class="li-s">Your private folder · survives chat deletion</div></div><div class="li-r"><svg viewBox="0 0 24 24"><path d="M8.59 16.59L13.17 12 8.59 7.41 10 6l6 6-6 6z"/></svg></div>`;
+      pwRow.parentNode.insertBefore(row, pwRow.nextSibling);
+      row.addEventListener("click", openSaved);
     }
   }
 
@@ -2900,12 +3082,292 @@ video.media-real { max-height: 300px; }
   }
 
   // ============================================================
+  //  Group chats (admin-created; NOT end-to-end encrypted by design —
+  //  the creating admin can read/moderate. Membership is the access gate.)
+  // ============================================================
+  let groupItems = [];          // groups I'm a member of (for the chat list)
+  let groupsUnsub = null;
+  let activeGroup = null;        // the open group
+  let groupMsgs = [];
+  let groupThreadUnsub = null;
+  function groupSnip(kind, body, meta) {
+    if (kind === "image") return "📷 Photo";
+    if (kind === "video") return "🎬 Video";
+    if (kind === "doc") return "📄 " + ((meta && meta.docname) || "Document");
+    return (body || "").slice(0, 140);
+  }
+  function stopGroupsListener() { if (groupsUnsub) { groupsUnsub(); groupsUnsub = null; } }
+  function startGroupsListener() {
+    if (!session) return;
+    stopGroupsListener();
+    const q = f().query(groupsCol(), f().where("members", "array-contains", session.uid));
+    groupsUnsub = f().onSnapshot(q, (snap) => {
+      const items = [];
+      snap.forEach(d => {
+        const g = d.data(), lm = g.lastMsg || null;
+        const last_at = lm ? (lm.at || 0) : (g.updatedAt || Date.parse(g.createdAt || "") || 0);
+        const seen = Prefs.get("nx_gseen_" + d.id, 0);
+        const unread = !!(lm && lm.from !== session.uid && (lm.at || 0) > seen);
+        const preview = lm ? ((lm.from === session.uid ? "You: " : ((lm.fromName ? lm.fromName + ": " : ""))) + (lm.body || "")) : "Group created";
+        items.push({ id: d.id, name: g.name, avatar: g.avatar, color: g.color, members: g.members || [], memberInfo: g.memberInfo || {}, preview, last_at, unread });
+      });
+      groupItems = items;
+      if (activeGroup) { const g = items.find(x => x.id === activeGroup.id); if (g) Object.assign(activeGroup, g); }
+      paintChatList($("#search-input") ? $("#search-input").value : "");
+    }, (err) => { console.warn("groups listener", err); groupItems = []; });
+  }
+  async function openGroup(g) {
+    activeGroup = g;
+    $("#group-head-avatar").textContent = g.avatar || "👥";
+    $("#group-head-avatar").style.cssText = "width:40px;height:40px;font-size:16px;background:" + (g.color || "#6366f1");
+    $("#group-head-name").textContent = g.name;
+    const n = (g.members || []).length;
+    $("#group-head-sub").textContent = n + " member" + (n === 1 ? "" : "s");
+    $("#group-messages").innerHTML = "";
+    show("screen-group");
+    startGroupThread();
+  }
+  function stopGroupThread() { if (groupThreadUnsub) { groupThreadUnsub(); groupThreadUnsub = null; } }
+  function startGroupThread() {
+    stopGroupThread();
+    if (!activeGroup) return;
+    const q = f().query(groupMsgsCol(activeGroup.id), f().orderBy("createdAt", "desc"), f().limit(200));
+    groupThreadUnsub = f().onSnapshot(q, (snap) => {
+      const msgs = [];
+      snap.forEach(d => {
+        const m = d.data();
+        if ((m.hiddenFor || []).includes(session.uid)) return;
+        msgs.push({ id: d.id, from: m.from, fromName: m.fromName || "", mine: m.from === session.uid, body: m.body, kind: m.kind, meta: m.meta || {}, created_at: tsMillis(m.createdAt), deleted: !!m.deleted });
+      });
+      msgs.sort((a, b) => a.created_at - b.created_at);
+      groupMsgs = msgs;
+      renderGroupMessages();
+      Prefs.set("nx_gseen_" + activeGroup.id, Date.now());
+    }, (err) => { console.warn("group thread", err); });
+  }
+  function renderGroupBubble(m) {
+    const out = m.mine, meta = m.meta || {};
+    if (m.deleted) return `<div class="bubble ${out ? "out" : "in"} is-deleted" data-id="${escapeHtml(m.id)}"><div class="txt deleted">🚫 ${out ? "You deleted this message" : "This message was deleted"}</div><span class="foot">${fmtTime(m.created_at)}</span></div>`;
+    const who = (!out && m.fromName) ? `<div class="rq-name" style="margin-bottom:2px">${escapeHtml(m.fromName)}</div>` : "";
+    let inner = "";
+    if (m.kind === "image") inner = meta.data ? `<img class="media-real" src="${escapeHtml(safeMediaSrc(meta.data))}" loading="lazy">${meta.caption ? `<div class="txt">${escapeHtml(meta.caption)}</div>` : ""}` : "";
+    else if (m.kind === "video") inner = meta.data ? `<video class="media-real" src="${escapeHtml(safeMediaSrc(meta.data))}" controls playsinline></video>` : "";
+    else if (m.kind === "doc") inner = `<a class="doc-chip" ${meta.data ? `href="${escapeHtml(safeHref(meta.data))}" download="${escapeHtml(meta.docname || 'file')}"` : ""}><span class="di"><svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8l-6-6z"/></svg></span><span><div class="dn">${escapeHtml(meta.docname || "Document")}</div><div class="ds">${escapeHtml(meta.docsize || "")}${meta.data ? " · Tap to open" : ""}</div></span></a>`;
+    else inner = `<div class="txt">${escapeHtml(m.body)}</div>`;
+    return `<div class="bubble ${out ? "out" : "in"}" data-id="${escapeHtml(m.id)}">${who}${inner}<span class="foot">${fmtTime(m.created_at)}</span></div>`;
+  }
+  function renderGroupMessages() {
+    const box = $("#group-messages");
+    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+    if (!groupMsgs.length) { box.innerHTML = `<div class="empty-state" style="height:100%"><div class="big">👋</div><div>No messages yet</div></div>`; return; }
+    let html = "", lastDay = "";
+    groupMsgs.forEach(m => {
+      const day = new Date(m.created_at).toDateString();
+      if (day !== lastDay) { lastDay = day; html += `<div class="day-sep"><span>${daySepLabel(m.created_at)}</span></div>`; }
+      html += renderGroupBubble(m);
+    });
+    box.innerHTML = html;
+    if (atBottom) box.scrollTop = box.scrollHeight;
+    $$(".bubble", box).forEach(b => b.addEventListener("click", (e) => {
+      if (e.target.closest("a, video, audio")) return;          // let links / media controls work
+      const img = e.target.closest("img.media-real");
+      if (img) { openLightbox(img.src); return; }               // tap a photo → lightbox
+      openGroupMsgMenu(b.dataset.id);
+    }));
+  }
+  async function sendGroupMessage(body, kind, meta) {
+    if (!activeGroup) return;
+    const doc = { from: session.uid, fromName: session.user.name, body: body || "", kind: kind || "text", meta: meta || {}, createdAt: f().serverTimestamp() };
+    try {
+      await f().addDoc(groupMsgsCol(activeGroup.id), doc);
+      try { await f().updateDoc(groupRef(activeGroup.id), { lastMsg: { body: groupSnip(kind, body, meta), from: session.uid, fromName: session.user.name, at: Date.now() }, updatedAt: Date.now() }); } catch (e) {}
+    } catch (e) { toast("Couldn't send message."); }
+  }
+  function openGroupAttach() {
+    openModal(`<h3>Share to group</h3>
+      <div class="msg-menu">
+        <button class="msg-act" data-ga="photo"><span class="ma-ic">🖼️</span>Photo</button>
+        <button class="msg-act" data-ga="video"><span class="ma-ic">🎬</span>Video</button>
+        <button class="msg-act" data-ga="doc"><span class="ma-ic">📄</span>Document</button>
+      </div>
+      <div class="modal-actions"><button class="cancel">Cancel</button></div>`,
+      (root) => $$("[data-ga]", root).forEach(b => b.addEventListener("click", async () => {
+        const kind = b.dataset.ga; closeModal();
+        if (kind === "photo") { const file = await pickFile("image/*"); if (!file) return; toast("Preparing photo…"); try { const data = await compressImage(file); sendGroupMessage("", "image", { data }); } catch (e) { toast("Couldn't send photo"); } return; }
+        const file = await pickFile(kind === "video" ? "video/*" : "*/*"); if (!file) return;
+        if (file.size > MAX_BYTES) { toast((kind === "video" ? "Video" : "File") + " too large for the free plan (max ~800 KB)"); return; }
+        try { const data = await fileToDataURL(file); if (kind === "video") sendGroupMessage("", "video", { data }); else sendGroupMessage("", "doc", { data, docname: file.name, docsize: (file.size / 1024).toFixed(0) + " KB" }); }
+        catch (e) { toast("Couldn't send file"); }
+      })));
+  }
+  function openGroupMsgMenu(id) {
+    const m = groupMsgs.find(x => x.id === id); if (!m || m.deleted) return;
+    const canDel = m.mine || isAdminSession();
+    openModal(`<h3>Message</h3>
+      <div class="msg-menu">
+        ${m.body && m.kind === "text" ? `<button class="msg-act" data-a="copy"><span class="ma-ic">⧉</span>Copy text</button>` : ""}
+        <button class="msg-act" data-a="save"><span class="ma-ic">📁</span>Save to my folder</button>
+        ${canDel ? `<button class="msg-act danger" data-a="del"><span class="ma-ic">🗑</span>Delete for everyone</button>` : ""}
+      </div>
+      <div class="modal-actions"><button class="cancel">Cancel</button></div>`,
+      (root) => $$(".msg-act", root).forEach(b => b.addEventListener("click", async () => {
+        const a = b.dataset.a; closeModal();
+        if (a === "copy") { copyText(m.body); toast("Copied"); }
+        else if (a === "save") saveToVault(m);
+        else if (a === "del") { try { await f().updateDoc(f().doc(FB.db, "groups", activeGroup.id, "messages", id), { deleted: true, body: "", meta: {} }); } catch (e) { toast("Couldn't delete"); } }
+      })));
+  }
+  function openGroupInfo() {
+    if (!activeGroup) return;
+    const g = activeGroup, info = g.memberInfo || {};
+    const rows = (g.members || []).map(uid => { const mi = info[uid] || {}; return `<div class="list-item" style="border-radius:12px;background:var(--card-2);margin-bottom:8px"><div class="avatar" style="width:40px;height:40px;font-size:16px;background:${escapeHtml(mi.color || "#888")}">${escapeHtml(mi.avatar || "👤")}</div><div class="li-body"><div class="li-t">${escapeHtml(mi.name || "Member")}${uid === session.uid ? " (you)" : ""}</div></div></div>`; }).join("");
+    openModal(`<h3>${escapeHtml(g.name)}</h3><div class="msub">${(g.members || []).length} members</div>
+      <div style="max-height:40vh;overflow:auto">${rows}</div>
+      ${isAdminSession() ? `<button class="btn-mini" id="gi-manage" style="margin-top:8px"><svg viewBox="0 0 24 24"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25z"/></svg>Manage group</button>` : ""}
+      <div class="modal-actions"><button class="cancel">Close</button></div>`,
+      (root) => { const mg = $("#gi-manage", root); if (mg) mg.addEventListener("click", () => { closeModal(); openEditGroup(g.id); }); });
+  }
+
+  // ============================================================
+  //  Saved folder (private per-user vault; items encrypted to the
+  //  user's OWN key so even an admin / the database can't read them,
+  //  and they survive "Delete all messages").
+  // ============================================================
+  let vaultKeyCache = null;
+  async function vaultKey() {
+    if (vaultKeyCache) return vaultKeyCache;
+    if (!myPrivKey) return null;
+    try {
+      // A stable AES key only the owner can reproduce: SHA-256 of their own
+      // (device-held) private key. No one without the private key can derive it,
+      // so saved items are unreadable to the admin / the database.
+      const pk = await _sc().exportKey("pkcs8", myPrivKey);
+      const hash = await _sc().digest("SHA-256", pk);
+      vaultKeyCache = await _sc().importKey("raw", hash, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+      return vaultKeyCache;
+    } catch (e) { return null; }
+  }
+  async function saveToVault(m) {
+    const k = await vaultKey();
+    if (!k) { toast("Can't save — sign in again to unlock your keys"); return; }
+    const meta = m.meta || {};
+    const item = { savedAt: Date.now(), fromMe: !!m.mine };
+    try {
+      if (m.kind === "image" || m.kind === "video" || m.kind === "doc") {
+        if (!meta.data) { toast("Nothing to save"); return; }
+        const d = parseDataUrl(meta.data); if (!d) { toast("Couldn't read media"); return; }
+        const enc = await e2eEncBytes(k, d.bytes);
+        item.kind = m.kind; item.mime = d.mime; item.encData = enc.ct; item.dataIv = enc.iv;
+        if (meta.docname) item.name = await e2eEnc(k, meta.docname);
+        if (meta.caption) item.caption = await e2eEnc(k, meta.caption);
+      } else {
+        const text = m.body || ""; if (!text) { toast("Nothing to save"); return; }
+        item.kind = "note"; item.body = await e2eEnc(k, text);
+      }
+      await f().addDoc(vaultCol(), item);
+      toast("Saved to your folder 📁");
+    } catch (e) { toast("Couldn't save"); }
+  }
+  async function openSaved() { show("screen-saved"); renderSaved(); }
+  let savedItems = [];
+  async function renderSaved() {
+    const list = $("#saved-list");
+    list.innerHTML = `<div class="empty-state"><div class="big">📁</div><div>Loading…</div></div>`;
+    let items = [];
+    try { const q = await f().getDocs(f().query(vaultCol(), f().orderBy("savedAt", "desc"))); q.forEach(d => items.push(Object.assign({ id: d.id }, d.data()))); }
+    catch (e) { list.innerHTML = `<div class="empty-state"><div class="big">⚠️</div><div>Couldn't load your folder</div></div>`; return; }
+    if (!items.length) { list.innerHTML = `<div class="empty-state"><div class="big">📁</div><div>No saved files yet</div><div style="font-size:13px;max-width:240px">Tap any photo, file or message in a chat and choose <b>Save to my folder</b>. Saved items stay even after chats are deleted.</div></div>`; return; }
+    const k = await vaultKey();
+    for (const it of items) {
+      try {
+        if (it.encData && k) { const bytes = await e2eDecBytes(k, it.dataIv, it.encData); const mime = /^[\w.+-]+\/[\w.+-]+$/.test(it.mime || "") ? it.mime : "application/octet-stream"; it._data = "data:" + mime + ";base64," + _b64(bytes); }
+        if (it.name && k) it._name = await e2eDec(k, it.name);
+        if (it.caption && k) it._caption = await e2eDec(k, it.caption);
+        if (it.body && k) it._body = await e2eDec(k, it.body);
+      } catch (e) {}
+    }
+    savedItems = items;
+    list.innerHTML = `<div class="saved-grid">${items.map(savedCard).join("")}</div>`;
+    $$("[data-open]", list).forEach(b => b.addEventListener("click", () => { const it = savedItems.find(x => x.id === b.dataset.open); if (it && it._data && it.kind === "image") openLightbox(it._data); }));
+    $$("[data-del]", list).forEach(b => b.addEventListener("click", (e) => { e.stopPropagation(); confirmDeleteSaved(b.dataset.del); }));
+  }
+  function savedCard(it) {
+    const when = fmtListTime(it.savedAt);
+    const del = `<button class="saved-del" data-del="${escapeHtml(it.id)}" aria-label="Delete">✕</button>`;
+    if (it.kind === "image" && it._data) return `<div class="saved-card" data-open="${escapeHtml(it.id)}"><img src="${escapeHtml(safeMediaSrc(it._data))}" loading="lazy">${del}<div class="sc-cap">${escapeHtml(it._caption || when)}</div></div>`;
+    if (it.kind === "video" && it._data) return `<div class="saved-card"><video src="${escapeHtml(safeMediaSrc(it._data))}" controls playsinline></video>${del}<div class="sc-cap">${escapeHtml(when)}</div></div>`;
+    if (it.kind === "doc") return `<div class="saved-card doc"><a class="doc-chip" ${it._data ? `href="${escapeHtml(safeHref(it._data))}" download="${escapeHtml(it._name || 'file')}"` : ""}><span class="di"><svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8l-6-6z"/></svg></span><span><div class="dn">${escapeHtml(it._name || "Document")}</div><div class="ds">Saved ${escapeHtml(when)}</div></span></a>${del}</div>`;
+    return `<div class="saved-card note">${del}<div class="sc-note">${escapeHtml(it._body || "Saved note")}</div><div class="sc-cap">${escapeHtml(when)}</div></div>`;
+  }
+  function confirmDeleteSaved(id) {
+    openModal(`<h3>Remove from folder?</h3><div class="msub">This deletes the saved copy. It can't be undone.</div><div class="modal-actions"><button class="cancel">Cancel</button><button class="confirm" style="background:var(--danger)">Delete</button></div>`,
+      (root) => $(".confirm", root).addEventListener("click", async () => { closeModal(); try { await f().deleteDoc(vaultRef(id)); renderSaved(); toast("Removed"); } catch (e) { toast("Couldn't remove"); } }));
+  }
+
+  // ============================================================
+  //  Inject the group-chat + saved-folder screens (kept in JS so both
+  //  apps stay identical without editing two HTML shells).
+  // ============================================================
+  const BACK_SVG = `<svg viewBox="0 0 24 24"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></svg>`;
+  function injectExtraUI() {
+    if ($("#screen-group")) return;
+    const st = document.createElement("style");
+    st.textContent = `
+      .saved-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;padding:12px}
+      .saved-card{position:relative;background:var(--card-2,#1b1b1b);border-radius:14px;overflow:hidden;min-height:80px;display:flex;flex-direction:column}
+      .saved-card img,.saved-card video{width:100%;height:120px;object-fit:cover;display:block;cursor:pointer}
+      .saved-card.doc,.saved-card.note{padding:12px}
+      .saved-card .doc-chip{display:flex;gap:8px;align-items:center;text-decoration:none;color:inherit}
+      .sc-cap{font-size:12px;padding:6px 8px;color:var(--muted,#8a8a8a);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+      .sc-note{font-size:14px;white-space:pre-wrap;word-break:break-word;flex:1}
+      .saved-del{position:absolute;top:6px;right:6px;width:24px;height:24px;border:none;border-radius:50%;background:rgba(0,0,0,.55);color:#fff;font-size:13px;line-height:1;cursor:pointer;display:grid;place-items:center;z-index:2}
+      .saved-card.note .saved-del,.saved-card.doc .saved-del{background:var(--danger,#ef4444)}`;
+    document.head.appendChild(st);
+    const wrap = document.createElement("div");
+    wrap.innerHTML = `
+      <section class="screen" id="screen-group">
+        <header class="topbar"><div class="topbar-row">
+          <button class="icon-btn" id="group-back" aria-label="Back">${BACK_SVG}</button>
+          <div class="avatar" id="group-head-avatar" style="width:40px;height:40px;font-size:16px"></div>
+          <div class="chat-head-info grow"><span class="nm" id="group-head-name">—</span><span class="st" id="group-head-sub"></span></div>
+          <button class="icon-btn" id="btn-group-menu" aria-label="Group info"><svg viewBox="0 0 24 24"><path d="M12 8a2 2 0 100-4 2 2 0 000 4zm0 2a2 2 0 100 4 2 2 0 000-4zm0 6a2 2 0 100 4 2 2 0 000-4z"/></svg></button>
+        </div></header>
+        <div class="messages" id="group-messages"></div>
+        <div class="composer" id="group-composer">
+          <div class="pill"><textarea id="group-input" rows="1" placeholder="Message"></textarea>
+            <button id="btn-group-attach" aria-label="Attach"><svg viewBox="0 0 24 24"><path d="M16.5 6v11.5a4 4 0 11-8 0V5a2.5 2.5 0 015 0v10.5a1 1 0 11-2 0V6H10v9.5a2.5 2.5 0 005 0V5a4 4 0 00-8 0v12.5a5.5 5.5 0 0011 0V6h-1.5z"/></svg></button>
+          </div>
+          <button class="send-btn" id="btn-group-send" aria-label="Send"><svg viewBox="0 0 24 24"><path d="M3 20.5L21 12 3 3.5v6l12 2.5-12 2.5v6z"/></svg></button>
+        </div>
+      </section>
+      <section class="screen" id="screen-saved">
+        <header class="topbar"><div class="topbar-row">
+          <button class="icon-btn" id="saved-back" aria-label="Back">${BACK_SVG}</button>
+          <div class="grow"><h1>Saved</h1><div class="sub">Your private folder · encrypted</div></div>
+        </div></header>
+        <div class="scroll" id="saved-list"></div>
+      </section>`;
+    while (wrap.firstElementChild) frame.appendChild(wrap.firstElementChild);
+    $$(".screen", frame).forEach(s => screens[s.id] = s);
+    // group screen wiring
+    const gi = $("#group-input");
+    $("#group-back").addEventListener("click", () => { stopGroupThread(); activeGroup = null; gi.value = ""; gi.style.height = "auto"; show("screen-chats", { back: true }); });
+    gi.addEventListener("input", () => { gi.style.height = "auto"; gi.style.height = Math.min(gi.scrollHeight, 110) + "px"; });
+    gi.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); doGroupSend(); } });
+    $("#btn-group-send").addEventListener("click", doGroupSend);
+    $("#btn-group-attach").addEventListener("click", openGroupAttach);
+    $("#btn-group-menu").addEventListener("click", openGroupInfo);
+    $("#saved-back").addEventListener("click", () => show("screen-profile", { back: true }));
+  }
+  function doGroupSend() { const gi = $("#group-input"), v = gi.value.trim(); if (!v) return; gi.value = ""; gi.style.height = "auto"; sendGroupMessage(v, "text", {}); }
+
+  // ============================================================
   //  Boot
   // ============================================================
   async function boot() {
     settings = Prefs.get(K.settings, { theme: "whatsapp", sound: true, readReceipts: true });
     applyTheme(settings.theme);
-    buildNavClones(); buildEmoji(); renderThemeGrid();
+    buildNavClones(); buildEmoji(); renderThemeGrid(); injectExtraUI();
     try {
       await loadFirebase();
     } catch (e) {
@@ -2923,6 +3385,7 @@ video.media-real { max-height: 300px; }
   }
   boot();
 })();
+
 
 
 

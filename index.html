@@ -1610,6 +1610,9 @@ video.media-real { max-height: 300px; }
 
   async function doLogin(username, password) {
     const email = emailFor(username);
+    // A deliberate login clears any pending force-logout flag so boot() won't
+    // sign this fresh session straight back out.
+    try { localStorage.removeItem("nx_forcelogout"); } catch (e) {}
     let cred;
     try {
       cred = await FB.authMod.signInWithEmailAndPassword(FB.auth, email, password);
@@ -1647,7 +1650,7 @@ video.media-real { max-height: 300px; }
     // previous user lingers (messages, folder, caches) on a shared device. The flag
     // guarantees boot() force-signs-out and refuses session restore even if the
     // signOut above failed to clear Firebase's persisted auth.
-    try { sessionStorage.setItem("nx_forcelogout", "1"); } catch (e) {}
+    try { localStorage.setItem("nx_forcelogout", "1"); } catch (e) {}
     try { location.reload(); } catch (e) {}
   }
 
@@ -1675,10 +1678,27 @@ video.media-real { max-height: 300px; }
     return it.body || "";
   }
   function stopConversationsListener() { if (listUnsub) { listUnsub(); listUnsub = null; } }
+  // Watch my admin-granted links LIVE (non-admins only). When an admin connects or
+  // disconnects me, linkedUids/canDM update immediately — a new contact becomes
+  // reachable, and a revoked one disappears — without needing to sign in again.
+  let linksUnsub = null;
+  function stopLinksListener() { if (linksUnsub) { linksUnsub(); linksUnsub = null; } }
+  function startLinksListener() {
+    stopLinksListener();
+    if (!session || isAdminSession()) return;
+    try {
+      const lq = f().query(linksCol(), f().where("users", "array-contains", session.uid));
+      linksUnsub = f().onSnapshot(lq, async () => {
+        await refreshContacts();
+        try { paintChatList($("#search-input") ? $("#search-input").value : ""); } catch (e) {}
+      }, (e) => {});
+    } catch (e) {}
+  }
   async function startConversationsListener(fallback) {
     if (!session) return;
     stopConversationsListener();
     await refreshContacts();
+    startLinksListener();
     startGroupsListener();
     // Scan only the most-recent messages to build the chat list, instead of the whole
     // history — this is what stops the app from getting slower as messages pile up.
@@ -2044,7 +2064,7 @@ video.media-real { max-height: 300px; }
     } catch (e) { toast("Couldn't send message."); }
   }
 
-  function stopListeners() { stopThreadListener(); stopConversationsListener(); stopChatMeta(); stopGroupsListener(); stopGroupThread(); }
+  function stopListeners() { stopThreadListener(); stopConversationsListener(); stopLinksListener(); stopChatMeta(); stopGroupsListener(); stopGroupThread(); }
 
   // ============================================================
   //  Composer (unchanged UI behaviour)
@@ -3430,8 +3450,14 @@ video.media-real { max-height: 300px; }
     // Restore session if already signed in on this device.
     FB.authMod.onAuthStateChanged(FB.auth, async (u) => {
       // If a logout was in progress, force sign-out and refuse to restore the session.
-      let forced = false; try { forced = sessionStorage.getItem("nx_forcelogout") === "1"; } catch (e) {}
-      if (forced) { try { sessionStorage.removeItem("nx_forcelogout"); } catch (e) {} if (u) { try { await FB.authMod.signOut(FB.auth); } catch (e) {} } return; }
+      let forced = false; try { forced = localStorage.getItem("nx_forcelogout") === "1"; } catch (e) {}
+      if (forced) {
+        // Keep the flag set until sign-out truly succeeds (or there's no user left),
+        // so a failed signOut can't leave a restorable session — every reload retries.
+        if (u) { try { await FB.authMod.signOut(FB.auth); } catch (e) { return; } }
+        try { localStorage.removeItem("nx_forcelogout"); } catch (e) {}
+        return;
+      }
       if (u && !session) {
         const profile = await fetchProfile(u.uid);
         if (profile && profile.status === "active") { session = { uid: u.uid, user: pubUser(u.uid, profile) }; await restoreCrypto(u.uid); enterApp(); }
@@ -3440,6 +3466,7 @@ video.media-real { max-height: 300px; }
   }
   boot();
 })();
+
 
 
 

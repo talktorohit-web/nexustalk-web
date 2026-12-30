@@ -1360,7 +1360,10 @@ video.media-real { max-height: 300px; }
   // Values still pass through escapeHtml so they can never break out of the attribute.
   const safeMediaSrc = (u) => /^(data:|blob:)/i.test(String(u || "")) ? String(u) : "";
   const safeHref = (u) => /^(https?:|data:|blob:)/i.test(String(u || "")) ? String(u) : "#";
-  function avatarStyle(c) { return `background:${escapeHtml((c && c.color) || "#888")}`; }
+  // Only ever emit a validated hex colour into a style string, so a tampered
+  // profile/group colour can't inject extra CSS declarations.
+  const safeColor = (c) => /^#[0-9a-fA-F]{3,8}$/.test(String(c == null ? "" : c)) ? String(c) : "#888";
+  function avatarStyle(c) { return `background:${safeColor(c && c.color)}`; }
   function tickSVG(status) {
     if (status === "read") return `<span class="status-tick"><svg class="tick-read" viewBox="0 0 24 24"><path d="M18 7l-1.4-1.4-6.3 6.3 1.4 1.4L18 7zm4.2-1.4L11.7 16.2 7.5 12l-1.4 1.4L11.7 19l12-12-1.5-1.4zM.4 13.4 6 19l1.4-1.4L1.8 12 .4 13.4z"/></svg></span>`;
     if (status === "delivered") return `<span class="status-tick"><svg class="tick-sent" viewBox="0 0 24 24"><path d="M18 7l-1.4-1.4-6.3 6.3 1.4 1.4L18 7zm4.2-1.4L11.7 16.2 7.5 12l-1.4 1.4L11.7 19l12-12-1.5-1.4zM.4 13.4 6 19l1.4-1.4L1.8 12 .4 13.4z"/></svg></span>`;
@@ -1632,7 +1635,8 @@ video.media-real { max-height: 300px; }
     hangUp(true); stopIncoming(); stopPresence(); handledCalls = new Set();
     if (session) { try { await KeyStore.del(session.uid); } catch (e) {} }   // drop device key on explicit logout
     myPrivKey = null; myPubB64 = null; for (const k in convKeyCache) delete convKeyCache[k];
-    vaultKeyCache = null; activeGroup = null; groupItems = []; groupMsgs = []; linkedUids = new Set(); adminUids = new Set();
+    vaultKeyCache = null; activeGroup = null; groupItems = []; groupMsgs = []; savedItems = []; linkedUids = new Set(); adminUids = new Set();
+    try { const sl = $("#saved-list"); if (sl) sl.innerHTML = ""; const gm = $("#group-messages"); if (gm) gm.innerHTML = ""; closeLightbox(); } catch (e) {}
     try { await FB.authMod.signOut(FB.auth); } catch (e) {}
     session = null; activeContact = null;
     navStack = ["screen-login"];
@@ -1732,7 +1736,7 @@ video.media-real { max-height: 300px; }
       const ticks = (!it.isGroup && it.outgoing) ? tickSVG(it.unread ? "delivered" : "read") : "";
       const tag = it.isGroup ? `<span class="pill-status" style="background:color-mix(in srgb,#6366f1 20%,transparent);color:#6366f1;margin-left:6px">Group</span>` : "";
       return `<div class="chat-row ${it.unread ? "unread" : ""}" data-${it.isGroup ? "group" : "chat"}="${escapeHtml(it.id)}">
-        <div class="avatar" style="background:${escapeHtml(it.color || "#888")}">${escapeHtml(it.avatar || "👤")}</div>
+        <div class="avatar" style="background:${safeColor(it.color)}">${escapeHtml(it.avatar || "👤")}</div>
         <div class="meta">
           <div class="line1"><span class="name">${escapeHtml(it.name)}${tag}</span><span class="time">${it.last_at ? fmtListTime(it.last_at) : ""}</span></div>
           <div class="line2">${ticks}<span class="snippet">${escapeHtml(it.body || "")}</span>${badge}</div>
@@ -2009,6 +2013,7 @@ video.media-real { max-height: 300px; }
 
   async function sendMessage(body, kind, meta) {
     if (!activeContact) return;
+    if (!canDM(activeContact.id)) { toast("You're not connected with this person yet."); return; }
     const doc = {
       pair: pairKey(session.uid, activeContact.id),
       participants: [session.uid, activeContact.id],
@@ -2229,10 +2234,23 @@ video.media-real { max-height: 300px; }
     return ids.length;
   }
   async function adminEmptyAllMessages() {
-    const snap = await f().getDocs(msgsCol());   // admin-only read of all messages
+    const snap = await f().getDocs(msgsCol());   // admin-only read of all 1:1 messages
     const ids = []; snap.forEach(d => ids.push(d.id));
     await deleteInBatches(ids);
-    return ids.length;
+    // Also clear group-chat messages and their last-message previews, so
+    // "empty database" really empties everything.
+    let groupCount = 0;
+    try {
+      const gs = await f().getDocs(groupsCol());
+      for (const gd of gs.docs) {
+        try {
+          const ms = await f().getDocs(groupMsgsCol(gd.id));
+          for (const md of ms.docs) { try { await f().deleteDoc(md.ref); groupCount++; } catch (e) {} }
+          await f().updateDoc(groupRef(gd.id), { lastMsg: f().deleteField(), updatedAt: Date.now() });
+        } catch (e) {}
+      }
+    } catch (e) {}
+    return ids.length + groupCount;
   }
   function confirmClearChat(contact) {
     if (!contact) return;
@@ -2665,7 +2683,7 @@ video.media-real { max-height: 300px; }
     catch (e) { $("#admin-groups").innerHTML = `<div class="msub" style="padding:8px 0">Couldn't load groups.</div>`; return; }
     const box = $("#admin-groups");
     if (!groups.length) { box.innerHTML = `<div class="msub" style="padding:8px 0">No groups yet. Create one to start a group chat.</div>`; return; }
-    box.innerHTML = groups.map(g => `<div class="user-card" data-g="${escapeHtml(g.id)}"><div class="avatar" style="background:${escapeHtml(g.color || '#6366f1')}">${escapeHtml(g.avatar || '👥')}</div><div class="uc-body"><div class="uc-name">${escapeHtml(g.name)}</div><div class="uc-user">${(g.members || []).length} members</div></div><div class="uc-actions"><button data-gact="edit" title="Manage group"><svg viewBox="0 0 24 24"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25z"/></svg></button></div></div>`).join("");
+    box.innerHTML = groups.map(g => `<div class="user-card" data-g="${escapeHtml(g.id)}"><div class="avatar" style="background:${safeColor(g.color)}">${escapeHtml(g.avatar || '👥')}</div><div class="uc-body"><div class="uc-name">${escapeHtml(g.name)}</div><div class="uc-user">${(g.members || []).length} members</div></div><div class="uc-actions"><button data-gact="edit" title="Manage group"><svg viewBox="0 0 24 24"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25z"/></svg></button></div></div>`).join("");
     $$("[data-g]", box).forEach(card => { const gid = card.dataset.g; $$("[data-gact]", card).forEach(b => b.addEventListener("click", () => openEditGroup(gid))); });
   }
   function groupMemberInfo(members) {
@@ -2968,6 +2986,7 @@ video.media-real { max-height: 300px; }
   }
   async function startCall(contact, type) {
     if (inCall) return;
+    if (!canDM(contact.id)) { toast("You can only call people your admin has connected you with."); return; }
     let stream;
     try { stream = await getMedia(type); } catch (e) { toast(type === "video" ? "Camera & mic access needed" : "Microphone access needed"); return; }
     inCall = true; localStream = stream;
@@ -3119,7 +3138,8 @@ video.media-real { max-height: 300px; }
   async function openGroup(g) {
     activeGroup = g;
     $("#group-head-avatar").textContent = g.avatar || "👥";
-    $("#group-head-avatar").style.cssText = "width:40px;height:40px;font-size:16px;background:" + (g.color || "#6366f1");
+    $("#group-head-avatar").style.cssText = "width:40px;height:40px;font-size:16px";
+    $("#group-head-avatar").style.background = safeColor(g.color || "#6366f1");
     $("#group-head-name").textContent = g.name;
     const n = (g.members || []).length;
     $("#group-head-sub").textContent = n + " member" + (n === 1 ? "" : "s");
@@ -3148,7 +3168,11 @@ video.media-real { max-height: 300px; }
   function renderGroupBubble(m) {
     const out = m.mine, meta = m.meta || {};
     if (m.deleted) return `<div class="bubble ${out ? "out" : "in"} is-deleted" data-id="${escapeHtml(m.id)}"><div class="txt deleted">🚫 ${out ? "You deleted this message" : "This message was deleted"}</div><span class="foot">${fmtTime(m.created_at)}</span></div>`;
-    const who = (!out && m.fromName) ? `<div class="rq-name" style="margin-bottom:2px">${escapeHtml(m.fromName)}</div>` : "";
+    // Trust the uid (rules enforce from == auth.uid), not the client-sent name:
+    // resolve the display name from the group's member list.
+    const mi = activeGroup && activeGroup.memberInfo ? activeGroup.memberInfo[m.from] : null;
+    const senderName = (mi && mi.name) || m.fromName || "Member";
+    const who = !out ? `<div class="rq-name" style="margin-bottom:2px">${escapeHtml(senderName)}</div>` : "";
     let inner = "";
     if (m.kind === "image") inner = meta.data ? `<img class="media-real" src="${escapeHtml(safeMediaSrc(meta.data))}" loading="lazy">${meta.caption ? `<div class="txt">${escapeHtml(meta.caption)}</div>` : ""}` : "";
     else if (m.kind === "video") inner = meta.data ? `<video class="media-real" src="${escapeHtml(safeMediaSrc(meta.data))}" controls playsinline></video>` : "";
@@ -3214,13 +3238,19 @@ video.media-real { max-height: 300px; }
         const a = b.dataset.a; closeModal();
         if (a === "copy") { copyText(m.body); toast("Copied"); }
         else if (a === "save") saveToVault(m);
-        else if (a === "del") { try { await f().updateDoc(f().doc(FB.db, "groups", activeGroup.id, "messages", id), { deleted: true, body: "", meta: {} }); } catch (e) { toast("Couldn't delete"); } }
+        else if (a === "del") {
+          try {
+            await f().updateDoc(f().doc(FB.db, "groups", activeGroup.id, "messages", id), { deleted: true, body: "", meta: {} });
+            const last = groupMsgs[groupMsgs.length - 1];                 // if it was the latest, scrub the chat-list preview too
+            if (last && last.id === id) { try { await f().updateDoc(groupRef(activeGroup.id), { lastMsg: { body: "🚫 message deleted", from: m.from, fromName: m.fromName || "", at: Date.now() }, updatedAt: Date.now() }); } catch (e) {} }
+          } catch (e) { toast("Couldn't delete"); }
+        }
       })));
   }
   function openGroupInfo() {
     if (!activeGroup) return;
     const g = activeGroup, info = g.memberInfo || {};
-    const rows = (g.members || []).map(uid => { const mi = info[uid] || {}; return `<div class="list-item" style="border-radius:12px;background:var(--card-2);margin-bottom:8px"><div class="avatar" style="width:40px;height:40px;font-size:16px;background:${escapeHtml(mi.color || "#888")}">${escapeHtml(mi.avatar || "👤")}</div><div class="li-body"><div class="li-t">${escapeHtml(mi.name || "Member")}${uid === session.uid ? " (you)" : ""}</div></div></div>`; }).join("");
+    const rows = (g.members || []).map(uid => { const mi = info[uid] || {}; return `<div class="list-item" style="border-radius:12px;background:var(--card-2);margin-bottom:8px"><div class="avatar" style="width:40px;height:40px;font-size:16px;background:${safeColor(mi.color)}">${escapeHtml(mi.avatar || "👤")}</div><div class="li-body"><div class="li-t">${escapeHtml(mi.name || "Member")}${uid === session.uid ? " (you)" : ""}</div></div></div>`; }).join("");
     openModal(`<h3>${escapeHtml(g.name)}</h3><div class="msub">${(g.members || []).length} members</div>
       <div style="max-height:40vh;overflow:auto">${rows}</div>
       ${isAdminSession() ? `<button class="btn-mini" id="gi-manage" style="margin-top:8px"><svg viewBox="0 0 24 24"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25z"/></svg>Manage group</button>` : ""}
@@ -3229,18 +3259,20 @@ video.media-real { max-height: 300px; }
   }
 
   // ============================================================
-  //  Saved folder (private per-user vault; items encrypted to the
-  //  user's OWN key so even an admin / the database can't read them,
-  //  and they survive "Delete all messages").
+  //  Saved folder: a private per-user vault. The collection is owner-only at the
+  //  security-rules level (the admin has no read access to it through the app),
+  //  and every item is encrypted at rest with a key derived from the owner's
+  //  device-held private key — so it's never stored as plaintext and other users
+  //  can't read it. Saved items survive "Delete all messages".
   // ============================================================
   let vaultKeyCache = null;
   async function vaultKey() {
     if (vaultKeyCache) return vaultKeyCache;
     if (!myPrivKey) return null;
     try {
-      // A stable AES key only the owner can reproduce: SHA-256 of their own
-      // (device-held) private key. No one without the private key can derive it,
-      // so saved items are unreadable to the admin / the database.
+      // A stable AES key derived from the owner's own (device-held) private key
+      // (SHA-256 of it). Combined with the owner-only rules on /vault, saved items
+      // aren't readable by other users and are never stored as plaintext.
       const pk = await _sc().exportKey("pkcs8", myPrivKey);
       const hash = await _sc().digest("SHA-256", pk);
       vaultKeyCache = await _sc().importKey("raw", hash, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
@@ -3385,6 +3417,7 @@ video.media-real { max-height: 300px; }
   }
   boot();
 })();
+
 
 
 
